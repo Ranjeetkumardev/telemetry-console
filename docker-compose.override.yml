@@ -1,0 +1,5 @@
+# Dev-only extras, loaded automatically by `docker compose up`
+services:
+  backend:
+    ports:
+      - "8080:8080"

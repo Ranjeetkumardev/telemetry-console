@@ -1,0 +1,13 @@
+{
+  "dependencies": {
+    "leaflet": "^1.9.4",
+    "react-leaflet": "^5.0.0",
+    "recharts": "^3.11.3",
+    "zustand": "^5.1.0"
+  },
+  "devDependencies": {
+    "@types/leaflet": "^1.9.23",
+    "prettier": "^3.10.2",
+    "vitest": "^5.1.2"
+  }
+}

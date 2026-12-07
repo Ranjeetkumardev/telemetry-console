@@ -2,11 +2,11 @@
 
 ## IoT Telemetry Platform
 
-| Document item | Value |
-|---|---|
-| Document type | Low-Level Design |
-| Audience | Backend, frontend, database, and DevOps engineers |
-| Scope | Implementation classes, SQL, APIs, state, interfaces, and behavior |
+| Document item | Value                                                              |
+| ------------- | ------------------------------------------------------------------ |
+| Document type | Low-Level Design                                                   |
+| Audience      | Backend, frontend, database, and DevOps engineers                  |
+| Scope         | Implementation classes, SQL, APIs, state, interfaces, and behavior |
 
 ## 1. Purpose
 
@@ -53,6 +53,32 @@ docker-compose.yml
 .env
 ```
 
+```text
++----------------+       +----------------+       +----------------+
+|   Simulator    |--MQTT-|   Mosquitto    |--MQTT-| Go Backend     |
++----------------+       +----------------+       +------+---------+
+                                                         |
+                         +-------------------------------+
+                         |               |               |
+                         v               v               v
+                 +-------+------+ +------+-------+ +-----+----------+
+                 | Ingest /     | | History      | | WebSocket Hub |
+                 | validation   | | service      | | live events   |
+                 +-------+------+ +------+-------+ +----------------+
+                         |                |
+                         +-------+--------+
+                                 v
+                         +-------+--------+
+                         | Device / Reading|
+                         | repositories    |
+                         +-------+---------+
+                                 | SQL
+                                 v
+                         +-------+---------+
+                         |  TimescaleDB    |
+                         +-----------------+
+```
+
 ## 3. Backend Entry Point
 
 File:
@@ -90,6 +116,28 @@ router.Get("/api/v1/devices", ...)
 router.Get("/api/v1/devices/{id}/readings", ...)
 
 http.ListenAndServe(cfg.HTTPAddr, router)
+```
+
+```text
+Process startup
+     |
+     v
+Load and validate config
+     |
+     v
+Open PostgreSQL pool
+     |
+     v
+Create repositories -> services -> metrics -> hub
+     |
+     v
+Connect MQTT -> subscribe to telemetry namespace
+     |
+     v
+Create Chi router -> register health, metrics, REST, and WebSocket
+     |
+     v
+Listen for HTTP and handle context shutdown
 ```
 
 ## 4. Configuration LLD
@@ -389,6 +437,35 @@ else:
 increment accepted
 ```
 
+```text
+MQTT delivery
+     |
+     v
+Parse and validate topic
+     |                      \
+  invalid                    valid
+     |                         |
+     v                         v
+metric: bad_topic        Decode JSON payload
+                              |
+                              v
+                         Decode succeeds?
+                         /             \
+                      No               Yes
+                       |                |
+                       v                v
+             metric: invalid_payload  Ingest reading
+                                           |
+                                           v
+                                      Valid and stored?
+                                      /             \
+                                  No                 Yes
+                                   |                   |
+                                   v                   v
+                        metric: rejected         Broadcast live event
+                                                  or count duplicate
+```
+
 ## 9. Ingest Service LLD
 
 File:
@@ -581,6 +658,23 @@ LIMIT $4;
 
 No rows are not an error. The result is an empty slice.
 
+```text
+READINGS                         DEVICES
++--------------------------+     +--------------------------+
+| device_id (FK)           |     | device_id (PK)          |
+| ts                       |     | latitude                |
+| temperature_c            |     | longitude               |
+| humidity_pct             |     | first_seen              |
++--------------------------+     | last_seen               |
+       |
+       | JOIN USING device_id
+       v
++--------------------------+
+| device_id | ts | values  |
+| latitude  | longitude    |
++--------------------------+
+```
+
 ## 14. History Service LLD
 
 File:
@@ -599,12 +693,12 @@ backend/internal/service/history.go
 
 Error mapping:
 
-| Domain error | HTTP status |
-|---|---|
-| `ErrInvalidDeviceID` | 400 |
-| `ErrInvalidRange` | 400 |
-| `ErrDeviceNotFound` | 404 |
-| database failure | 500 |
+| Domain error         | HTTP status |
+| -------------------- | ----------- |
+| `ErrInvalidDeviceID` | 400         |
+| `ErrInvalidRange`    | 400         |
+| `ErrDeviceNotFound`  | 404         |
+| database failure     | 500         |
 
 ## 15. HTTP Router LLD
 
@@ -907,13 +1001,13 @@ simulator/internal/device/fleet.go
 
 The current fixed locations are:
 
-| Sensor | Latitude | Longitude | City |
-|---|---:|---:|---|
-| sensor-001 | 28.6139 | 77.2090 | New Delhi |
-| sensor-002 | 19.0760 | 72.8777 | Mumbai |
-| sensor-003 | 12.9716 | 77.5946 | Bengaluru |
-| sensor-004 | 13.0827 | 80.2707 | Chennai |
-| sensor-005 | 22.5726 | 88.3639 | Kolkata |
+| Sensor     | Latitude | Longitude | City      |
+| ---------- | -------: | --------: | --------- |
+| sensor-001 |  28.6139 |   77.2090 | New Delhi |
+| sensor-002 |  19.0760 |   72.8777 | Mumbai    |
+| sensor-003 |  12.9716 |   77.5946 | Bengaluru |
+| sensor-004 |  13.0827 |   80.2707 | Chennai   |
+| sensor-005 |  22.5726 |   88.3639 | Kolkata   |
 
 The fleet generates one independent random model per sensor.
 
@@ -1097,6 +1191,23 @@ HTTP shutdown timeout:
 
 - 10 seconds.
 
+```text
+Backend process
+     |
+     | SIGINT or SIGTERM
+     v
+Cancel application context
+     |
+     +--> Close MQTT subscriber
+     |
+     +--> Shutdown HTTP server (10-second timeout)
+     |
+     +--> Close PostgreSQL pool
+     |
+     v
+Process exits
+```
+
 ## 31. Docker LLD
 
 ### Database
@@ -1135,19 +1246,41 @@ Receives:
 
 Docker calls the backend binary with `-healthcheck`, which performs an HTTP request to `127.0.0.1:8080/healthz`.
 
+```text
+Host Browser
+    |
+    | 3000
+    v
+Frontend container <-- 8080 --> Backend container
+                                     |
+                       +-------------+-------------+
+                       |                           |
+                    1883/TCP                    5432/TCP
+                       |                           |
+                       v                           v
+                 Mosquitto container       TimescaleDB container
+                       ^                           ^
+                       |                           |
+                 1883/TCP                   migration job
+                       |                           |
+                 Simulator container ---------> migrate schema
+
+Persistent volume: pgdata18 mounted at /var/lib/postgresql
+```
+
 ## 32. LLD Test Matrix
 
-| Unit | Test focus |
-|---|---|
-| Config | missing variables, invalid URLs, QoS, origins, defaults |
-| Domain | device ID, timestamps, ranges, NaN and infinities |
-| Ingest | device/reading mismatch, validation, upsert/insert calls |
-| History | range validation, unknown devices, repository calls |
-| MQTT topic | parsing, wildcard namespace handling |
-| WebSocket hub | registration, removal, broadcast |
-| Device repository | SQL upsert and latest selection |
-| Reading repository | insert and range behavior |
-| Frontend merge utility | deduplicate and sort readings |
+| Unit                   | Test focus                                               |
+| ---------------------- | -------------------------------------------------------- |
+| Config                 | missing variables, invalid URLs, QoS, origins, defaults  |
+| Domain                 | device ID, timestamps, ranges, NaN and infinities        |
+| Ingest                 | device/reading mismatch, validation, upsert/insert calls |
+| History                | range validation, unknown devices, repository calls      |
+| MQTT topic             | parsing, wildcard namespace handling                     |
+| WebSocket hub          | registration, removal, broadcast                         |
+| Device repository      | SQL upsert and latest selection                          |
+| Reading repository     | insert and range behavior                                |
+| Frontend merge utility | deduplicate and sort readings                            |
 
 ## 33. Recommended Future LLD Changes
 

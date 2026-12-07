@@ -2,13 +2,13 @@
 
 ## IoT Telemetry Platform
 
-| Document item | Value |
-|---|---|
-| Product | IoT Telemetry Platform |
-| Document type | High-Level Design |
-| Audience | Engineering, DevOps, reviewers, architects |
-| Environment | Docker Compose, local development, container deployment |
-| Status | Current implementation |
+| Document item | Value                                                   |
+| ------------- | ------------------------------------------------------- |
+| Product       | IoT Telemetry Platform                                  |
+| Document type | High-Level Design                                       |
+| Audience      | Engineering, DevOps, reviewers, architects              |
+| Environment   | Docker Compose, local development, container deployment |
+| Status        | Current implementation                                  |
 
 ## 1. Executive Summary
 
@@ -66,12 +66,12 @@ The current implementation does not provide:
 
 ## 3. Stakeholders and Use Cases
 
-| Stakeholder | Primary use cases |
-|---|---|
+| Stakeholder        | Primary use cases                                               |
+| ------------------ | --------------------------------------------------------------- |
 | Operations analyst | Monitor reporting sensors, inspect map locations, review values |
-| Developer | Run locally, inspect logs, test APIs, modify domain rules |
-| Platform reviewer | Validate architecture and setup reproducibility |
-| DevOps engineer | Deploy containers, monitor health, reset or retain data |
+| Developer          | Run locally, inspect logs, test APIs, modify domain rules       |
+| Platform reviewer  | Validate architecture and setup reproducibility                 |
+| DevOps engineer    | Deploy containers, monitor health, reset or retain data         |
 
 ### Core use cases
 
@@ -85,68 +85,78 @@ The current implementation does not provide:
 
 ## 4. System Context
 
-```mermaid
-flowchart LR
-    Analyst[Operations user] -->|Browser| Frontend[React dashboard]
-    Frontend -->|REST| Backend[Go backend]
-    Frontend -->|WebSocket| Backend
+```text
+                         +-----------------------+
+                         |  Operations / Analyst |
+                         +----------+------------+
+                                    | Browser
+                                    v
+                         +----------+------------+
+                         |   React Dashboard     |
+                         |   Nginx or Vite       |
+                         +----+--------------+---+
+                              | REST         | WebSocket
+                              v              v
+                         +----------+------------+
+                         |      Go Backend       |
+                         | API | MQTT | WS | SQL |
+                         +----+----------+-------+
+                              |          |
+                              | SQL      | MQTT subscribe
+                              v          v
+                       +------+--+  +----+-----+
+                       |TimeScale|  | Mosquitto|
+                       |  DB     |  |  Broker  |
+                       +---------+  +----+-----+
+                                            ^ MQTT publish
+                                            |
+                                    +-------+-------+
+                                    | Go Simulator  |
+                                    +---------------+
 
-    Simulator[Go sensor simulator] -->|MQTT publish| Broker[MQTT broker]
-    Broker -->|MQTT subscribe| Backend
-
-    Backend -->|SQL| Database[(PostgreSQL / TimescaleDB)]
-    Backend -->|Health / metrics| Ops[Operators / Prometheus]
-
-    subgraph DockerCompose[Docker Compose]
-        Frontend
-        Backend
-        Broker
-        Database
-        Simulator
-        Migrator[Migration job]
-    end
+ Docker Compose runs the dashboard, backend, broker, database,
+ migration job, and simulator as reproducible containers.
 ```
 
 The frontend is the operator-facing control plane. The backend is the application and integration plane. MQTT transports device events. PostgreSQL persists authoritative state.
 
 ## 5. Container and Component View
 
-```mermaid
-flowchart TB
-    subgraph Edge
-        Browser[Browser]
-        Nginx[Nginx or Vite proxy]
-    end
-
-    subgraph Application
-        Server[Go HTTP and WebSocket server]
-        MQTTSubscriber[MQTT subscriber]
-        Ingest[Ingest service]
-        History[History service]
-        Repositories[Device and reading repositories]
-    end
-
-    subgraph Infrastructure
-        Mosquitto[Mosquitto MQTT broker]
-        Timescale[(TimescaleDB)
-        devices
-        readings]
-        Migrator[Go migration job]
-        Prometheus[Prometheus scrape endpoint]
-    end
-
-    Browser --> Nginx
-    Nginx -->|REST| Server
-    Nginx -->|WebSocket| Server
-    Simulator[Go simulator] --> Mosquitto
-    Mosquitto --> MQTTSubscriber
-    MQTTSubscriber --> Ingest
-    Ingest --> Repositories
-    Repositories --> Timescale
-    Server --> History
-    History --> Repositories
-    Migrator --> Timescale
-    Server --> Prometheus
+```text
+Browser
+  |
+  v
+Nginx or Vite Proxy
+  |
+  +----------------------+----------------------+
+  | REST                 | WebSocket            |
+  v                      v                      |
++---------------- Go HTTP / WebSocket Server ---+
+|                                                |
+|  +----------------+  +--------------------+   |
+|  | MQTT subscriber|  | History service    |   |
+|  +-------+--------+  +---------+----------+   |
+|          |                     |              |
+|          v                     v              |
+|  +------------------ Device / Reading ------+ |
+|  |              Repository interfaces       | |
+|  +---------------------+--------------------+ |
++------------------------|----------------------+ |
+                         v                        |
+                  +------+------+                 |
+                  |  TimescaleDB |                 |
+                  | devices      |                 |
+                  | readings     |                 |
+                  +------+-------+                 |
+                         ^                         |
+                         | migration               |
+                  +------+-------+                 |
+                  |  Go migrator |                 |
+                  +--------------+                 |
+                                                   |
+Go simulator --> Mosquitto --> MQTT subscriber     |
+                                                  |
+Prometheus <-- /metrics --------------------------+
 ```
 
 ## 6. Docker Compose Runtime
@@ -177,79 +187,86 @@ Host local Go database host: `127.0.0.1:5433`, mapped to container port `5432`.
 
 ### 7.1 Telemetry ingestion flow
 
-```mermaid
-sequenceDiagram
-    participant Simulator
-    participant MQTT as Mosquitto
-    participant Subscriber as Go MQTT subscriber
-    participant Ingest as Ingest service
-    participant DeviceRepo as Device repository
-    participant ReadingRepo as Reading repository
-    participant DB as PostgreSQL
-    participant Hub as WebSocket hub
-
-    Simulator->>MQTT: Publish JSON reading
-    MQTT->>Subscriber: Deliver topic and payload
-    Subscriber->>Subscriber: Parse topic and decode JSON
-    Subscriber->>Ingest: Ingest(topic ID, reading)
-    Ingest->>Ingest: Validate reading
-    Ingest->>DeviceRepo: Upsert device
-    DeviceRepo->>DB: Insert or update devices row
-    Ingest->>ReadingRepo: Insert reading
-    ReadingRepo->>DB: Insert or deduplicate reading
-
-    alt Reading inserted
-        Subscriber->>Hub: Broadcast live event
-        Hub-->>Browser: Push JSON reading
-    else Duplicate reading
-        Subscriber->>Subscriber: Count duplicate metric
-    end
+```text
+Simulator --> Mosquitto --> MQTT Subscriber --> Ingest Service
+                                                      |
+                                                      v
+                                              Validate reading
+                                                      |
+                                    +-----------------+-----------------+
+                                    v                                   v
+                            Device Repository                     Reading Repository
+                                    |                                   |
+                                    v                                   v
+                             devices table                         readings table
+                                    |                                   |
+                                    +-----------------+-----------------+
+                                                      |
+                                                      v
+                                             Reading inserted?
+                                           /                     \
+                                         Yes                     No
+                                          |                       |
+                                          v                       v
+                                  WebSocket Hub           Count duplicate
+                                          |                    metric
+                                          v
+                                    Browser client
 ```
 
 ### 7.2 Inventory retrieval flow
 
-```mermaid
-sequenceDiagram
-    participant Browser
-    participant Frontend
-    participant Backend
-    participant History
-    participant DeviceRepo
-    participant DB
-
-    Browser->>Frontend: Open dashboard
-    Frontend->>Backend: GET /api/v1/devices
-    Backend->>History: ListDevices()
-    History->>DeviceRepo: ListWithLatest()
-    DeviceRepo->>DB: Join devices and latest readings
-    DB-->>DeviceRepo: Device snapshots
-    DeviceRepo-->>History: Domain devices
-    History-->>Backend: Device snapshots
-    Backend-->>Frontend: JSON response
-    Frontend-->>Browser: Render map and directory
+```text
+Browser
+  |
+  | Open dashboard
+  v
+React Dashboard --GET /api/v1/devices--> Go Backend
+                                             |
+                                             v
+                                       History Service
+                                             |
+                                             v
+                                      Device Repository
+                                             |
+                                             | JOIN devices + latest readings
+                                             v
+                                         TimescaleDB
+                                             |
+                                             | Device snapshots
+                                             v
+                                        React Dashboard
+                                             |
+                                             v
+                                  Render map and directory
 ```
 
 ### 7.3 History retrieval flow
 
-```mermaid
-sequenceDiagram
-    participant Browser
-    participant Frontend
-    participant Backend
-    participant History
-    participant Repositories
-    participant DB
-
-    Browser->>Frontend: Select sensor/time window
-    Frontend->>Backend: GET /api/v1/devices/{id}/readings
-    Backend->>History: Validate and range query
-    History->>Repositories: Exists and Range
-    Repositories->>DB: Validate and query readings
-    DB-->>Repositories: Ordered readings
-    Repositories-->>History: Domain readings
-    History-->>Backend: Reading response
-    Backend-->>Frontend: JSON response
-    Frontend-->>Browser: Render chart
+```text
+Browser
+  |
+  | Select sensor and time window
+  v
+React Dashboard
+  |
+  | GET /api/v1/devices/{id}/readings
+  v
+Go Backend --> History Service --> Device / Reading Repositories
+                                        |
+                                        | Validate and range query
+                                        v
+                                    TimescaleDB
+                                        |
+                                        | Ordered readings
+                                        v
+                                  History Service
+                                        |
+                                        v
+                                  React Dashboard
+                                        |
+                                        v
+                                    Render chart
 ```
 
 ## 8. API Contract
@@ -285,7 +302,7 @@ Example conceptual response:
   "devices": [
     {
       "device_id": "sensor-001",
-      "location": {"latitude": 28.6139, "longitude": 77.209},
+      "location": { "latitude": 28.6139, "longitude": 77.209 },
       "first_seen": "2026-12-07T08:30:00Z",
       "last_seen": "2026-12-07T08:31:00Z",
       "latest": {
@@ -334,7 +351,7 @@ Conceptual event:
     "timestamp": "2026-12-07T08:31:00Z",
     "temperature_c": 28.5,
     "humidity_pct": 61.2,
-    "location": {"latitude": 28.6139, "longitude": 77.209}
+    "location": { "latitude": 28.6139, "longitude": 77.209 }
   }
 }
 ```
@@ -376,24 +393,19 @@ Fields:
 
 ## 10. Data Storage Design
 
-```mermaid
-erDiagram
-    DEVICES ||--o{ READINGS : has
+```text
++--------------------------+       +-----------------------------+
+| DEVICES                  |       | READINGS                    |
++--------------------------+       +-----------------------------+
+| device_id (PK)           |<------| device_id (PK, FK)          |
+| latitude                 |   1:N | ts (PK)                     |
+| longitude                |       | temperature_c               |
+| first_seen               |       | humidity_pct                |
+| last_seen                |       +-----------------------------+
++--------------------------+
 
-    DEVICES {
-        text device_id PK
-        double latitude
-        double longitude
-        timestamptz first_seen
-        timestamptz last_seen
-    }
-
-    READINGS {
-        text device_id PK,FK
-        timestamptz ts PK
-        double temperature_c
-        double humidity_pct
-    }
+One device can have many readings. The composite key
+(device_id, ts) prevents duplicate sensor samples.
 ```
 
 ### Device table purpose
@@ -437,13 +449,28 @@ Key areas:
 
 ### Full Docker deployment
 
-```mermaid
-flowchart LR
-    User -->|3000| Frontend
-    Frontend -->|8080 internal| Backend
-    Backend -->|5432| DB[(TimescaleDB)]
-    Backend -->|1883| MQTT[Mosquitto]
-    Simulator -->|1883| MQTT
+```text
+Browser User
+     |
+     | Host port 3000
+     v
++------------------+
+| Frontend / Nginx |
++--------+---------+
+         |
+         | Internal port 8080
+         v
++--------+---------+          1883          +-------------+
+| Go Backend       +------------------------> | Mosquitto   |
++----+-------------+                        +------+------+
+     |                                             ^
+     | 5432                                      1883
+     v                                             |
++----+-------------+                         +------+------+
+| TimescaleDB      |                         | Go Simulator|
++------------------+                         +-------------+
+
+PostgreSQL host port: 127.0.0.1:5433 -> container port 5432
 ```
 
 Host ports:
@@ -485,18 +512,18 @@ The current project is suitable for local development and demonstrations.
 
 ## 14. Reliability and Failure Handling
 
-| Failure | Handling |
-|---|---|
-| Database unavailable | Backend fails fast or retries based startup context |
-| MQTT disconnected | Paho configured for auto reconnect |
-| Duplicate MQTT delivery | database primary key deduplication |
-| Invalid payload | message counted and rejected/logged |
-| Topic mismatch | message rejected |
-| Database duplicate reading | not broadcast as live event |
-| Frontend REST failure | store enters error state and supports retry |
-| WebSocket disconnected | frontend reconnects with exponential backoff |
-| Old readings | retention removes records older than seven days |
-| Backend shutdown | graceful context and HTTP shutdown handling |
+| Failure                    | Handling                                            |
+| -------------------------- | --------------------------------------------------- |
+| Database unavailable       | Backend fails fast or retries based startup context |
+| MQTT disconnected          | Paho configured for auto reconnect                  |
+| Duplicate MQTT delivery    | database primary key deduplication                  |
+| Invalid payload            | message counted and rejected/logged                 |
+| Topic mismatch             | message rejected                                    |
+| Database duplicate reading | not broadcast as live event                         |
+| Frontend REST failure      | store enters error state and supports retry         |
+| WebSocket disconnected     | frontend reconnects with exponential backoff        |
+| Old readings               | retention removes records older than seven days     |
+| Backend shutdown           | graceful context and HTTP shutdown handling         |
 
 ## 15. Scalability
 
@@ -596,55 +623,55 @@ Recommended CI stages:
 
 ## 19. Recovery Procedure
 
-| Situation | Procedure |
-|---|---|
-| Backend no longer responds | restart backend container/process |
-| Database unavailable | check DB container and logs |
-| Old credentials | reset volume and recreate migration |
-| Simulator not publishing | verify Mosquitto and namespace |
-| Frontend missing data | verify backend, WebSocket, REST, and proxy |
-| Corrupt local test data | `docker compose down -v`, then restart |
+| Situation                  | Procedure                                  |
+| -------------------------- | ------------------------------------------ |
+| Backend no longer responds | restart backend container/process          |
+| Database unavailable       | check DB container and logs                |
+| Old credentials            | reset volume and recreate migration        |
+| Simulator not publishing   | verify Mosquitto and namespace             |
+| Frontend missing data      | verify backend, WebSocket, REST, and proxy |
+| Corrupt local test data    | `docker compose down -v`, then restart     |
 
 ## 20. Key Design Decisions
 
-| Decision | Rationale |
-|---|---|
-| Go backend | strong concurrency and compiled service binary |
-| PostgreSQL/TimescaleDB | durable relational and time-series storage |
-| MQTT | asynchronous sensor-style transport |
-| REST | simple inventory and history APIs |
-| WebSocket | low-latency browser live updates |
-| Repository interfaces | testability and separation |
-| Docker Compose | reproducible local environment |
-| React/Vite | responsive operator dashboard |
-| Goose migrations | controlled SQL schema evolution |
+| Decision               | Rationale                                      |
+| ---------------------- | ---------------------------------------------- |
+| Go backend             | strong concurrency and compiled service binary |
+| PostgreSQL/TimescaleDB | durable relational and time-series storage     |
+| MQTT                   | asynchronous sensor-style transport            |
+| REST                   | simple inventory and history APIs              |
+| WebSocket              | low-latency browser live updates               |
+| Repository interfaces  | testability and separation                     |
+| Docker Compose         | reproducible local environment                 |
+| React/Vite             | responsive operator dashboard                  |
+| Goose migrations       | controlled SQL schema evolution                |
 
 ## 21. Risks and Mitigations
 
-| Risk | Mitigation |
-|---|---|
-| Public MQTT namespace collision | require unique namespace |
-| Duplicate messages | composite primary key and conflict handling |
-| Invalid sensor data | domain validation |
-| Stale frontend readings | 15-second reporting threshold and REST refresh |
-| WebSocket loss | reconnect behavior and REST backfill |
-| Database growth | seven-day retention policy |
-| Credential exposure | environment variables and safe log fields |
-| Port conflicts | host port `5433` for local PostgreSQL |
-| Single-process WebSocket state | external pub/sub before horizontal scale |
+| Risk                            | Mitigation                                     |
+| ------------------------------- | ---------------------------------------------- |
+| Public MQTT namespace collision | require unique namespace                       |
+| Duplicate messages              | composite primary key and conflict handling    |
+| Invalid sensor data             | domain validation                              |
+| Stale frontend readings         | 15-second reporting threshold and REST refresh |
+| WebSocket loss                  | reconnect behavior and REST backfill           |
+| Database growth                 | seven-day retention policy                     |
+| Credential exposure             | environment variables and safe log fields      |
+| Port conflicts                  | host port `5433` for local PostgreSQL          |
+| Single-process WebSocket state  | external pub/sub before horizontal scale       |
 
 ## 22. Traceability Matrix
 
-| Requirement | Implementation |
-|---|---|
-| Register sensors | `DeviceRepo.Upsert` |
-| Store readings | `ReadingRepo.Insert` |
-| Prevent duplicates | `(device_id, ts)` primary key |
-| Query inventory | `DeviceRepo.ListWithLatest` |
-| Query history | `ReadingRepo.Range` |
-| Live updates | MQTT subscriber and WebSocket hub |
-| Health | `/healthz` |
-| Metrics | `/metrics` |
-| CSV export | `frontend/src/lib/csv.ts` |
-| Sensor map | `frontend/src/components/map/` |
+| Requirement               | Implementation                       |
+| ------------------------- | ------------------------------------ |
+| Register sensors          | `DeviceRepo.Upsert`                  |
+| Store readings            | `ReadingRepo.Insert`                 |
+| Prevent duplicates        | `(device_id, ts)` primary key        |
+| Query inventory           | `DeviceRepo.ListWithLatest`          |
+| Query history             | `ReadingRepo.Range`                  |
+| Live updates              | MQTT subscriber and WebSocket hub    |
+| Health                    | `/healthz`                           |
+| Metrics                   | `/metrics`                           |
+| CSV export                | `frontend/src/lib/csv.ts`            |
+| Sensor map                | `frontend/src/components/map/`       |
 | India simulator locations | `simulator/internal/device/fleet.go` |
